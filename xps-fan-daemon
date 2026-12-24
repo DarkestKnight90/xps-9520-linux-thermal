@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""
+Dell XPS 15 9520 Hybrid Fail-Safe Thermal & Fan Daemon (xps-fan-daemon).
+Reads settings from /etc/xps-thermal.conf (reloadable via SIGHUP).
+"""
+
+import atexit
+import glob
+import os
+import signal
+import time
+
+CONFIG_PATH = "/etc/xps-thermal.conf"
+
+DEFAULTS = {
+    "HIGH_TEMP_C": 78.0,
+    "LOW_TEMP_C": 66.0,
+    "TRIGGER_SECS": 2,
+    "RELEASE_SECS": 5,
+    "AC_PL1_W": 42.0,
+    "AC_PL2_W": 50.0,
+    "AC_TAU_S": 2.0,
+    "AC_PLATFORM_PROFILE": "performance",
+    "AC_GOVERNOR": "powersave",
+    "AC_EPP": "balance_performance",
+    "THERMAL_GUARD_ENABLE": 1,
+    "THERMAL_GUARD_HIGH_C": 95.0,
+    "THERMAL_GUARD_LOW_C": 87.0,
+    "GUARD_PL1_W": 35.0,
+    "GUARD_PL2_W": 40.0,
+    "BAT_MANAGE": 1,
+    "BAT_PL1_W": 25.0,
+    "BAT_PL2_W": 35.0,
+    "BAT_TAU_S": 2.0,
+    "BAT_PLATFORM_PROFILE": "balanced",
+    "BAT_GOVERNOR": "powersave",
+    "BAT_EPP": "balance_power",
+    "ENFORCE_SECS": 10,
+}
+
+CFG = dict(DEFAULTS)
+
+POLL_SECS = 1.0
+REASSERT_SECS = 15  # Check pwm1 every 15s; only write SMM if EC reset it
+
+RAPL_DIRS = (
+    "/sys/class/powercap/intel-rapl:0",
+    "/sys/class/powercap/intel-rapl-mmio:0",
+)
+PLATFORM_PROFILE_PATH = "/sys/firmware/acpi/platform_profile"
+PLATFORM_CHOICES_PATH = "/sys/firmware/acpi/platform_profile_choices"
+
+running = True
+reload_requested = False
+manual_active = False
+guard_active = False
+atexit_done = False
+
+_hwmon_cache = {}
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def load_config(path: str = CONFIG_PATH):
+    global CFG
+    new_cfg = dict(DEFAULTS)
+    if os.path.isfile(path):
+        try:
+            with open(path) as f:
+                for lineno, raw in enumerate(f, 1):
+                    line = raw.split("#", 1)[0].strip()
+                    if not line or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if not v:
+                        continue
+
+                    try:
+                        # Legacy microwatt / microsecond compatibility
+                        if k == "AC_PL1_UW":
+                            k, v = "AC_PL1_W", str(float(v) / 1_000_000.0)
+                        elif k == "AC_PL2_UW":
+                            k, v = "AC_PL2_W", str(float(v) / 1_000_000.0)
+                        elif k == "AC_TAU_US":
+                            k, v = "AC_TAU_S", str(float(v) / 1_000_000.0)
+
+                        if k not in new_cfg:
+                            continue
+                        if isinstance(DEFAULTS[k], float):
+                            new_cfg[k] = float(v)
+                        elif isinstance(DEFAULTS[k], int):
+                            new_cfg[k] = int(float(v))
+                        else:
+                            new_cfg[k] = v
+                    except ValueError:
+                        print(
+                            f"xps-fan-daemon: ignoring invalid {k}={v!r} at {path}:{lineno}",
+                            flush=True,
+                        )
+        except OSError as e:
+            print(f"xps-fan-daemon: warning reading {path}: {e}", flush=True)
+
+    # Validate & clamp safety bounds so typos (e.g. 42uW or inverted temps) never hurt
+    new_cfg["HIGH_TEMP_C"] = clamp(new_cfg["HIGH_TEMP_C"], 55.0, 95.0)
+    new_cfg["LOW_TEMP_C"] = clamp(new_cfg["LOW_TEMP_C"], 45.0, new_cfg["HIGH_TEMP_C"] - 4.0)
+    new_cfg["TRIGGER_SECS"] = int(clamp(new_cfg["TRIGGER_SECS"], 1, 30))
+    new_cfg["RELEASE_SECS"] = int(clamp(new_cfg["RELEASE_SECS"], 1, 60))
+
+    new_cfg["AC_PL1_W"] = clamp(new_cfg["AC_PL1_W"], 15.0, 115.0)
+    new_cfg["AC_PL2_W"] = clamp(new_cfg["AC_PL2_W"], new_cfg["AC_PL1_W"], 135.0)
+    new_cfg["AC_TAU_S"] = clamp(new_cfg["AC_TAU_S"], 0.5, 60.0)
+
+    new_cfg["THERMAL_GUARD_HIGH_C"] = clamp(new_cfg["THERMAL_GUARD_HIGH_C"], 85.0, 99.0)
+    new_cfg["THERMAL_GUARD_LOW_C"] = clamp(
+        new_cfg["THERMAL_GUARD_LOW_C"], 70.0, new_cfg["THERMAL_GUARD_HIGH_C"] - 3.0
+    )
+    new_cfg["GUARD_PL1_W"] = clamp(new_cfg["GUARD_PL1_W"], 15.0, new_cfg["AC_PL1_W"])
+    new_cfg["GUARD_PL2_W"] = clamp(new_cfg["GUARD_PL2_W"], new_cfg["GUARD_PL1_W"], new_cfg["AC_PL2_W"])
+
+    new_cfg["BAT_PL1_W"] = clamp(new_cfg["BAT_PL1_W"], 10.0, 65.0)
+    new_cfg["BAT_PL2_W"] = clamp(new_cfg["BAT_PL2_W"], new_cfg["BAT_PL1_W"], 90.0)
+    new_cfg["BAT_TAU_S"] = clamp(new_cfg["BAT_TAU_S"], 0.5, 60.0)
+    new_cfg["ENFORCE_SECS"] = int(clamp(new_cfg["ENFORCE_SECS"], 2, 120))
+
+    CFG = new_cfg
+
+
+def read_str(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_sysfs(path: str, val: str) -> bool:
+    try:
+        with open(path, "w") as f:
+            f.write(val)
+        return True
+    except OSError as e:
+        print(f"xps-fan-daemon: write {val} -> {path} failed: {e}", flush=True)
+        return False
+
+
+def find_hwmon(target_name: str, force_refresh: bool = False):
+    cached = _hwmon_cache.get(target_name)
+    if not force_refresh and cached and read_str(os.path.join(cached, "name")) == target_name:
+        return cached
+    for p in glob.glob("/sys/class/hwmon/hwmon*/name"):
+        if read_str(p) == target_name:
+            d = os.path.dirname(p)
+            _hwmon_cache[target_name] = d
+            return d
+    _hwmon_cache.pop(target_name, None)
+    return None
+
+
+def is_on_ac() -> bool:
+    # Support both standard Mains adapters and USB-C PD chargers across kernels/distros
+    for p in glob.glob("/sys/class/power_supply/*/online"):
+        parent = os.path.dirname(p)
+        psy_type = read_str(os.path.join(parent, "type"))
+        if psy_type in ("Mains", "USB") and read_str(p) == "1":
+            return True
+    # Fallback: check battery status if present
+    bat_statuses = [
+        read_str(p)
+        for p in glob.glob("/sys/class/power_supply/*/status")
+        if read_str(os.path.join(os.path.dirname(p), "type")) == "Battery"
+    ]
+    if bat_statuses and all(s in ("Charging", "Full", "Not charging") for s in bat_statuses if s):
+        return True
+    return False
+
+
+def enforce_power_profile():
+    on_ac = is_on_ac()
+    if on_ac:
+        mode = "AC-Guard" if guard_active else "AC"
+        pl1_uw = int(round((CFG["GUARD_PL1_W"] if guard_active else CFG["AC_PL1_W"]) * 1_000_000))
+        pl2_uw = int(round((CFG["GUARD_PL2_W"] if guard_active else CFG["AC_PL2_W"]) * 1_000_000))
+        tau_us = int(round(CFG["AC_TAU_S"] * 1_000_000))
+        plat = CFG["AC_PLATFORM_PROFILE"]
+        gov = CFG["AC_GOVERNOR"]
+        epp = CFG["AC_EPP"]
+    else:
+        if not CFG["BAT_MANAGE"]:
+            return
+        mode = "Battery"
+        pl1_uw = int(round(CFG["BAT_PL1_W"] * 1_000_000))
+        pl2_uw = int(round(CFG["BAT_PL2_W"] * 1_000_000))
+        tau_us = int(round(CFG["BAT_TAU_S"] * 1_000_000))
+        plat = CFG["BAT_PLATFORM_PROFILE"]
+        gov = CFG["BAT_GOVERNOR"]
+        epp = CFG["BAT_EPP"]
+
+    changed = []
+
+    # Platform profile (if supported and requested value is valid)
+    if plat and os.path.isfile(PLATFORM_PROFILE_PATH):
+        choices = read_str(PLATFORM_CHOICES_PATH).split()
+        if (not choices or plat in choices) and read_str(PLATFORM_PROFILE_PATH) != plat:
+            if write_sysfs(PLATFORM_PROFILE_PATH, plat):
+                changed.append(f"profile={plat}")
+
+    # RAPL MSR + MMIO (order PL2 vs PL1 safely to avoid PL1 > PL2 transient)
+    for d in RAPL_DIRS:
+        if not os.path.isdir(d):
+            continue
+        name = os.path.basename(d)
+        cur_pl1_s = read_str(f"{d}/constraint_0_power_limit_uw")
+        cur_pl2_s = read_str(f"{d}/constraint_1_power_limit_uw")
+        cur_tau_s = read_str(f"{d}/constraint_0_time_window_us")
+        cur_en = read_str(f"{d}/enabled")
+
+        cur_pl2 = int(cur_pl2_s) if cur_pl2_s.isdigit() else 0
+        # Hardware quantizes Tau (e.g. 2000000 -> 1998848); allow +-10% tolerance
+        tau_tol = max(150_000, int(tau_us * 0.10))
+        tau_ok = cur_tau_s.isdigit() and abs(int(cur_tau_s) - tau_us) <= tau_tol
+
+        if pl1_uw > cur_pl2:
+            if cur_pl2_s != str(pl2_uw) and write_sysfs(f"{d}/constraint_1_power_limit_uw", str(pl2_uw)):
+                changed.append(f"{name}.PL2={pl2_uw // 1_000_000}W")
+            if cur_pl1_s != str(pl1_uw) and write_sysfs(f"{d}/constraint_0_power_limit_uw", str(pl1_uw)):
+                changed.append(f"{name}.PL1={pl1_uw // 1_000_000}W")
+        else:
+            if cur_pl1_s != str(pl1_uw) and write_sysfs(f"{d}/constraint_0_power_limit_uw", str(pl1_uw)):
+                changed.append(f"{name}.PL1={pl1_uw // 1_000_000}W")
+            if cur_pl2_s != str(pl2_uw) and write_sysfs(f"{d}/constraint_1_power_limit_uw", str(pl2_uw)):
+                changed.append(f"{name}.PL2={pl2_uw // 1_000_000}W")
+
+        if not tau_ok and write_sysfs(f"{d}/constraint_0_time_window_us", str(tau_us)):
+            changed.append(f"{name}.Tau={tau_us / 1_000_000:.1f}s")
+        if cur_en != "1":
+            write_sysfs(f"{d}/enabled", "1")
+
+    epp_changed = False
+    for c in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq"):
+        if gov and read_str(f"{c}/scaling_governor") != gov:
+            if write_sysfs(f"{c}/scaling_governor", gov):
+                epp_changed = True
+        if epp and read_str(f"{c}/energy_performance_preference") != epp:
+            if write_sysfs(f"{c}/energy_performance_preference", epp):
+                epp_changed = True
+    if epp_changed:
+        changed.append(f"HWP={gov}/{epp}")
+
+    if changed:
+        print(f"xps-fan-daemon: Applied {mode} profile: " + ", ".join(changed), flush=True)
+
+
+def read_cpu_max_temp(coretemp_dir: str) -> float:
+    max_t = -1.0
+    for f in glob.glob(os.path.join(coretemp_dir, "temp*_input")):
+        s = read_str(f)
+        if s.lstrip("-").isdigit():
+            t = int(s) / 1000.0
+            if t > max_t:
+                max_t = t
+    return max_t
+
+
+def restore_auto(reason: str = "") -> bool:
+    global manual_active
+    dell_dir = find_hwmon("dell_smm")
+    ok = True
+    if dell_dir:
+        ok = write_sysfs(os.path.join(dell_dir, "pwm1_enable"), "2")
+    if ok:
+        if manual_active:
+            msg = f" ({reason})" if reason else ""
+            print(f"xps-fan-daemon: BIOS automatic fan control restored{msg}.", flush=True)
+        manual_active = False
+    return ok
+
+
+def shutdown_cleanup():
+    global atexit_done
+    if not atexit_done:
+        atexit_done = True
+        restore_auto("shutdown")
+
+
+def enable_max_fans(dell_dir: str) -> bool:
+    if not write_sysfs(os.path.join(dell_dir, "pwm1_enable"), "1"):
+        return False
+    ok1 = write_sysfs(os.path.join(dell_dir, "pwm1"), "255")
+    ok2 = write_sysfs(os.path.join(dell_dir, "pwm2"), "255")
+    return ok1 and ok2
+
+
+def handle_term(signum, _frame):
+    global running
+    print(f"xps-fan-daemon: Caught signal {signum}, shutting down...", flush=True)
+    running = False
+
+
+def handle_hup(_signum, _frame):
+    global reload_requested
+    reload_requested = True
+
+
+def log_config(prefix: str = "Starting"):
+    print(
+        f"xps-fan-daemon: {prefix} (fans >= {CFG['HIGH_TEMP_C']:.0f}C/{CFG['TRIGGER_SECS']}s -> max, "
+        f"<= {CFG['LOW_TEMP_C']:.0f}C/{CFG['RELEASE_SECS']}s -> auto; "
+        f"AC {CFG['AC_PL1_W']:.0f}W/{CFG['AC_PL2_W']:.0f}W/{CFG['AC_TAU_S']:.1f}s "
+        f"{CFG['AC_GOVERNOR']}/{CFG['AC_EPP']}; "
+        f"Guard={'on' if CFG['THERMAL_GUARD_ENABLE'] else 'off'} "
+        f">={CFG['THERMAL_GUARD_HIGH_C']:.0f}C->{CFG['GUARD_PL1_W']:.0f}W; "
+        f"Bat={'on' if CFG['BAT_MANAGE'] else 'off'})",
+        flush=True,
+    )
+
+
+def main():
+    global manual_active, guard_active, reload_requested
+    load_config(CONFIG_PATH)
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+    signal.signal(signal.SIGHUP, handle_hup)
+    atexit.register(shutdown_cleanup)
+
+    log_config("Starting")
+    enforce_power_profile()
+
+    hot_count = 0
+    cool_count = 0
+    guard_hot_count = 0
+    guard_cool_count = 0
+    reassert_count = 0
+    enforce_tick = 0
+    last_on_ac = is_on_ac()
+    last_mono = time.monotonic()
+
+    while running:
+        now_mono = time.monotonic()
+        dt = now_mono - last_mono
+        last_mono = now_mono
+
+        # Detect reload (SIGHUP) or resume from suspend (monotonic/wall jump or sleep hook SIGHUP)
+        if reload_requested or dt > POLL_SECS * 5.0:
+            reason = "SIGHUP" if reload_requested else f"resume/stall ({dt:.1f}s)"
+            reload_requested = False
+            load_config(CONFIG_PATH)
+            _hwmon_cache.clear()
+            manual_active = False  # Force fresh fan evaluation after sleep/reload
+            hot_count = cool_count = reassert_count = 0
+            log_config(f"Reloaded ({reason})")
+            enforce_power_profile()
+            last_on_ac = is_on_ac()
+            enforce_tick = 0
+
+        # Detect AC <-> Battery transitions immediately (1s latency instead of 10s)
+        cur_on_ac = is_on_ac()
+        if cur_on_ac != last_on_ac:
+            last_on_ac = cur_on_ac
+            if not cur_on_ac and guard_active:
+                guard_active = False
+            enforce_power_profile()
+            enforce_tick = 0
+
+        enforce_tick += 1
+        if enforce_tick >= CFG["ENFORCE_SECS"]:
+            enforce_power_profile()
+            enforce_tick = 0
+
+        coretemp_dir = find_hwmon("coretemp")
+        dell_dir = find_hwmon("dell_smm")
+        if not coretemp_dir or not dell_dir:
+            time.sleep(2.0)
+            last_mono = time.monotonic()
+            continue
+
+        temp = read_cpu_max_temp(coretemp_dir)
+        if temp < 0:
+            find_hwmon("coretemp", force_refresh=True)
+            time.sleep(POLL_SECS)
+            continue
+
+        # Shared-heatsink thermal guard (e.g. heavy CPU + RTX 3050 Ti load on AC)
+        if cur_on_ac and CFG["THERMAL_GUARD_ENABLE"]:
+            if not guard_active:
+                if temp >= CFG["THERMAL_GUARD_HIGH_C"]:
+                    guard_hot_count += 1
+                    if guard_hot_count >= 3:
+                        guard_active = True
+                        guard_hot_count = guard_cool_count = 0
+                        print(
+                            f"xps-fan-daemon: Thermal guard engaged at {temp:.1f}C -> "
+                            f"stepping PL1/PL2 to {CFG['GUARD_PL1_W']:.0f}W/{CFG['GUARD_PL2_W']:.0f}W",
+                            flush=True,
+                        )
+                        enforce_power_profile()
+                else:
+                    guard_hot_count = 0
+            else:
+                if temp <= CFG["THERMAL_GUARD_LOW_C"]:
+                    guard_cool_count += 1
+                    if guard_cool_count >= 5:
+                        guard_active = False
+                        guard_cool_count = guard_hot_count = 0
+                        print(
+                            f"xps-fan-daemon: Thermal guard released at {temp:.1f}C -> "
+                            f"restoring PL1/PL2 to {CFG['AC_PL1_W']:.0f}W/{CFG['AC_PL2_W']:.0f}W",
+                            flush=True,
+                        )
+                        enforce_power_profile()
+                else:
+                    guard_cool_count = 0
+
+        # Hybrid fan state machine
+        if not manual_active:
+            if temp >= CFG["HIGH_TEMP_C"]:
+                hot_count += 1
+                if hot_count >= CFG["TRIGGER_SECS"]:
+                    if enable_max_fans(dell_dir):
+                        manual_active = True
+                        hot_count = cool_count = reassert_count = 0
+                        print(
+                            f"xps-fan-daemon: CPU {temp:.1f}C >= {CFG['HIGH_TEMP_C']:.0f}C -> MAX FANS engaged",
+                            flush=True,
+                        )
+                    else:
+                        find_hwmon("dell_smm", force_refresh=True)
+            else:
+                hot_count = 0
+        else:
+            if temp <= CFG["LOW_TEMP_C"]:
+                cool_count += 1
+                if cool_count >= CFG["RELEASE_SECS"]:
+                    if restore_auto(f"CPU {temp:.1f}C <= {CFG['LOW_TEMP_C']:.0f}C"):
+                        cool_count = hot_count = 0
+                    else:
+                        find_hwmon("dell_smm", force_refresh=True)
+            else:
+                cool_count = 0
+                reassert_count += 1
+                if reassert_count >= REASSERT_SECS:
+                    reassert_count = 0
+                    # Only issue SMM writes if EC reset pwm1 away from 255
+                    if read_str(os.path.join(dell_dir, "pwm1")) != "255":
+                        enable_max_fans(dell_dir)
+
+        time.sleep(POLL_SECS)
+
+    shutdown_cleanup()
+
+
+if __name__ == "__main__":
+    main()

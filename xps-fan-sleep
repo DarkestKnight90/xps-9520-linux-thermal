@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# systemd-sleep hook for Dell XPS 15 9520 thermal & fan daemon:
+# - Before s2idle/suspend: restore BIOS auto fan control so fans never stay
+#   locked at max RPM while asleep.
+# - After resume: send SIGHUP to xps-fan-daemon so RAPL limits, HWP EPP, and
+#   fan state re-sync immediately on wake.
+
+case "${1:-}" in
+  pre)
+    H=$(grep -l "^dell_smm$" /sys/class/hwmon/hwmon*/name 2>/dev/null | xargs -r dirname || true)
+    if [ -n "$H" ] && [ -w "$H/pwm1_enable" ]; then
+      echo 2 > "$H/pwm1_enable" 2>/dev/null || true
+    fi
+    ;;
+  post)
+    systemctl reload xps-fan-daemon.service 2>/dev/null || true
+    ;;
+esac
+exit 0

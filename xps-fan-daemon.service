@@ -1,0 +1,14 @@
+[Unit]
+Description=Dell XPS 15 9520 Hybrid Fail-Safe Thermal & Fan Daemon
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/xps-fan-daemon
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStopPost=/bin/bash -c 'H=$(grep -l "^dell_smm$" /sys/class/hwmon/hwmon*/name 2>/dev/null | xargs -r dirname); [ -n "$H" ] && echo 2 > "$H/pwm1_enable" || true'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
